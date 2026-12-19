@@ -1142,17 +1142,15 @@ func compatibleModelEffort(current string, model gemini.ModelOption) string {
 	return current
 }
 
-// supportsNativeGoogleSearch uses provider-specific allowlists. Antigravity
-// OAuth exposes a curated reasoning-model catalogue; Gemini Developer API has
-// a different public model set, including Gemini 3.5 Flash-Lite.
+// supportsNativeGoogleSearch reports whether Google grounding can be
+// selected for a provider/model pair. Antigravity executes Search through a
+// separate provider-level web_search request, so the chat model need not
+// advertise native Search itself. Gemini Developer API keeps its model list.
 func supportsNativeGoogleSearch(provider, model string) bool {
 	model = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(model), "models/")))
 	switch provider {
 	case "gemini":
-		// Antigravity's private endpoint advertises native Web Search only
-		// for Gemini 3.1 Flash-Lite. Other IDs may exist as custom AGY models,
-		// but they do not have verified Antigravity Search support.
-		return model == "gemini-3.1-flash-lite"
+		return true
 	case "gemini-api":
 		switch model {
 		case "gemini-3.8-flash", "gemini-3.6-flash",
@@ -1165,8 +1163,8 @@ func supportsNativeGoogleSearch(provider, model string) bool {
 }
 
 // SearchModesForModel returns the modes selectable for a provider/model pair.
-// Tavily is client-side and can be used with any model; native Google Search
-// is offered only where the provider/model combination has been verified.
+// Tavily is client-side and can be used with any model. Antigravity Google
+// grounding is provider-level and uses a separate Search-capable request.
 func SearchModesForModel(provider, model string) []string {
 	modes := []string{config.SearchModeOff}
 	if supportsNativeGoogleSearch(provider, model) {
@@ -2143,8 +2141,7 @@ func (a *Agent) RunContext(ctx context.Context, prompt string, out io.Writer) er
 	var groundingMetadata *gemini.GroundingMetadata
 	if !noToolsForRun &&
 		a.cfg.ModelProvider == "gemini" &&
-		a.searchMode() == config.SearchModeGoogle &&
-		supportsNativeGoogleSearch(a.cfg.ModelProvider, a.cfg.Model) {
+		a.searchMode() == config.SearchModeGoogle {
 		searchMetadata, searchErr := a.prefetchAntigravityGoogleSearch(ctx, runGeneration, systemInstruction)
 		if searchErr != nil {
 			return searchErr
