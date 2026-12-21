@@ -41,7 +41,17 @@ func (a *Agent) prefetchAntigravityGoogleSearch(
 		return nil, err
 	}
 	a.recordModelAdapterCall(false)
-	content, err := a.model.Generate(ctx, request)
+	var content gemini.Content
+	var err error
+	if searchModel, ok := a.model.(interface {
+		GenerateAntigravityWebSearch(context.Context, gemini.Request) (gemini.Content, error)
+	}); ok {
+		content, err = searchModel.GenerateAntigravityWebSearch(ctx, request)
+	} else {
+		// Lightweight model stubs and alternate adapters retain the simple
+		// Generate contract; the production Antigravity client uses web_search.
+		content, err = a.model.Generate(ctx, request)
+	}
 	a.updateProviderPayloadMetrics(request.Diagnostics)
 	if err != nil {
 		return nil, fmt.Errorf("Antigravity Google Search preflight: %w", err)
