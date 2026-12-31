@@ -14,6 +14,7 @@ import (
 	"github.com/AmrUser-48/agy-open/internal/gemini"
 	"github.com/AmrUser-48/agy-open/internal/theme"
 	"github.com/AmrUser-48/agy-open/internal/tools"
+	terminalui "github.com/AmrUser-48/agy-open/internal/tui"
 )
 
 
@@ -48,6 +49,40 @@ func TestChatRequestDecodesSeparateWebCodeFont(t *testing.T) {
 	}
 	if request.WebFont != "system" || request.WebCodeFont != "terminus" {
 		t.Fatalf("font preferences decoded as UI:%q code:%q", request.WebFont, request.WebCodeFont)
+	}
+}
+
+func TestWebSlashCommandCatalogUsesTerminalCommands(t *testing.T) {
+	commands := terminalui.SlashCommandCatalog()
+	if len(commands) == 0 {
+		t.Fatal("slash command catalog is empty")
+	}
+	previous := ""
+	foundConfig := false
+	for _, command := range commands {
+		if command.Name <= previous {
+			t.Fatalf("slash command catalog is not sorted: %q then %q", previous, command.Name)
+		}
+		if command.Name == "/config" {
+			foundConfig = true
+		}
+		previous = command.Name
+	}
+	if !foundConfig {
+		t.Fatal("slash command catalog is missing /config")
+	}
+}
+
+func TestInteractiveWebUIHasSlashCommandPicker(t *testing.T) {
+	for _, required := range []string{
+		`id="slash-suggestions"`,
+		`/api/commands`,
+		`function updateSlashSuggestions`,
+		`terminal-only command`,
+	} {
+		if !strings.Contains(htmlUI, required) {
+			t.Errorf("interactive web UI is missing slash-command UI %q", required)
+		}
 	}
 }
 

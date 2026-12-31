@@ -350,6 +350,10 @@ type UI struct {
 	altScreenActive bool
 	exit            bool
 
+	lastFrame     []string
+	lastFrameCols int
+	lastFrameRows int
+
 	modelOptions []gemini.ModelOption
 	modelLoading bool
 	pendingOverlayParent *overlay
@@ -791,6 +795,8 @@ func (u *UI) handleKey(ctx context.Context, key string) {
 		u.trajectory = !u.trajectory
 		u.cfg.Trajectory = u.trajectory
 		u.persistConfig()
+	case "ALT-P":
+		u.openQuickActions()
 	case "CTRL-R":
 		if !u.working {
 			u.showDiff()
@@ -960,6 +966,8 @@ func (u *UI) handleLineKey(ctx context.Context, key string) {
 		u.trajectory = !u.trajectory
 		u.cfg.Trajectory = u.trajectory
 		u.persistConfig()
+	case "ALT-P":
+		u.openQuickActions()
 	case "CTRL-R":
 		if !u.working {
 			u.showDiff()
@@ -3776,6 +3784,8 @@ func (u *UI) changeOverlaySelection(ctx context.Context) {
 		u.overlay = nil
 	case "settings", "settings-category":
 		u.selectSettingsOverlay(o.index, ctx)
+	case "quick-actions":
+		u.selectQuickAction(o.index, ctx)
 	case "credential-providers":
 		if o.index >= 0 && o.index < len(o.values) {
 			u.openCredentialActions(o.values[o.index])
@@ -4260,6 +4270,8 @@ func (u *UI) changeLineOverlaySelection(ctx context.Context) {
 	case "settings", "settings-category":
 		u.selectSettingsOverlay(o.index, ctx)
 		if u.overlay != nil { u.renderLineOverlay() } else { u.printPrompt() }
+	case "quick-actions":
+		u.selectQuickAction(o.index, ctx)
 	case "credential-providers":
 		if o.index >= 0 && o.index < len(o.values) {
 			u.openCredentialActions(o.values[o.index])
@@ -5669,28 +5681,24 @@ func (u *UI) render() {
 	start := u.scrollTop
 	end := min(len(all), start+bodyRows)
 
-	var b strings.Builder
-	b.Grow((rows + 8) * cols)
-	b.WriteString("\x1b[?2026h\x1b[H")
-
-	// Header: useful identity only. Model/permission/account state lives in the
-	// status line when it is relevant instead of occupying the whole top bar.
-	b.WriteString("\x1b[2K" + u.col.bold + "agy-open" + u.col.reset)
-	b.WriteString("  " + u.col.dim + shortPath(u.agent.WorkspaceRoot()) + u.col.reset)
-	b.WriteString("\r\n")
-	b.WriteString("\x1b[2K" + strings.Repeat("─", cols) + "\r\n")
-
+	frame := make([]string, 0, rows)
+	addRow := func(text string) {
+		frame = append(frame, padFrameRow(text, cols))
+	}
+	header := u.col.bold + "agy-open" + u.col.reset
+	if u.agent != nil {
+		header += "  " + u.col.dim + shortPath(u.agent.WorkspaceRoot()) + u.col.reset
+	}
+	addRow(header)
+	addRow(strings.Repeat("─", max(0, cols-1)))
 	for i := start; i < end; i++ {
-		b.WriteString("\x1b[2K")
-		b.WriteString(u.paint(all[i].kind, all[i].text))
-		b.WriteString("\r\n")
+		addRow(u.paint(all[i].kind, clipCellsANSI(all[i].text, cols)))
 	}
 	for i := end; i < start+bodyRows; i++ {
-		b.WriteString("\x1b[2K\r\n")
+		addRow("")
 	}
-
-	b.WriteString("\x1b[2K" + strings.Repeat("─", cols) + "\r\n")
-	hint := "Enter send · Tab complete · PgUp/PgDn or Shift+↑/↓ scroll · Ctrl+C cancel/exit · / commands"
+	addRow(strings.Repeat("─", max(0, cols-1)))
+	hint := "Enter send · Tab complete · Alt+P actions · PgUp/PgDn or Shift+↑/↓ scroll · Ctrl+C cancel/exit · / commands"
 	if u.approval != nil {
 		if u.approval.scheduled {
 			hint = fmt.Sprintf("SCHEDULED TASK APPROVAL: %s%s%s  ·  1 allow once / 4 deny once",
@@ -5708,39 +5716,197 @@ func (u *UI) render() {
 	} else if maxScroll > 0 {
 		hint += fmt.Sprintf(" · output %d%%", (u.scrollTop*100)/maxScroll)
 	}
-	b.WriteString("\x1b[2K" + u.paint("hint", clipVisible(hint, cols)) + "\r\n")
-
+	addRow(u.paint("hint", clipCellsANSI(hint, cols)))
 	layout := layoutPrompt(u.promptDisplayInput(), u.cursor, cols)
-	b.WriteString("\x1b[2K")
 	for i, line := range layout.lines {
-		if i > 0 {
-			b.WriteString("\r\n  ")
+		if i == 0 {
+			addRow(u.col.bold + u.col.cyan + "› " + u.col.reset + u.paintPromptLine(line))
 		} else {
-			b.WriteString(u.col.bold + u.col.cyan + "› " + u.col.reset)
+			addRow("  " + u.paintPromptLine(line))
 		}
-		b.WriteString(u.paintPromptLine(line))
 	}
-
 	if u.completionActive {
-		_, _ = u.appendCompletionSuggestions(&b, "suggestions", cols)
-	}
-
-	promptStartRow := rows - promptRows - completionRows + 1
-	layoutCursor := layoutPrompt(u.promptDisplayInput(), u.cursor, cols)
-	b.WriteString(fmt.Sprintf("\x1b[%d;%dH", promptStartRow+layoutCursor.cursorRow, layoutCursor.cursorCol))
-
-	if u.overlay != nil {
-		b.WriteString(u.overlayFrame(cols))
-		promptRow := rows - u.promptRows(cols) - u.completionRows() + 1
-		if promptRow < 1 {
-			promptRow = 1
+		completionItems := completionRows - 1
+		if completionItems < 0 {
+			completionItems = 0
 		}
-		layout := layoutPrompt(u.promptDisplayInput(), u.cursor, cols)
-		b.WriteString(fmt.Sprintf("\x1b[%d;%dH", promptRow+layout.cursorRow, layout.cursorCol))
+		for _, row := range u.completionFrameRows("suggestions", cols, completionItems) {
+			addRow(row)
+		}
 	}
-	b.WriteString("\x1b[?25h\x1b[?2026l")
-	_, _ = os.Stdout.Write([]byte(b.String()))
+	if u.overlay != nil {
+		if overlay, overlayStart := u.overlayRows(cols, rows); overlayStart > 0 {
+			for i, row := range overlay {
+				if idx := overlayStart-1+i; idx >= 0 && idx < len(frame) {
+					frame[idx] = padFrameRow(row, cols)
+				}
+			}
+		}
+	}
+	u.flushFrame(frame, cols, rows, false)
+	promptStartRow := rows - promptRows - completionRows + 1
+	_, _ = fmt.Fprintf(os.Stdout, "\x1b[%d;%dH\x1b[?25h", promptStartRow+layout.cursorRow, layout.cursorCol)
 }
+func ansiCellWidth(s string) int {
+	return displayCellWidth(stripANSI(s))
+}
+
+func clipCellsANSI(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if ansiCellWidth(s) <= width {
+		return s
+	}
+	return clipVisible(s, width)
+}
+
+func padFrameRow(row string, cols int) string {
+	limit := cols - 1
+	if limit < 1 {
+		limit = 1
+	}
+	width := ansiCellWidth(row)
+	if width > limit {
+		return clipCellsANSI(row, limit)
+	}
+	if width < limit {
+		return row + strings.Repeat(" ", limit-width)
+	}
+	return row
+}
+
+func (u *UI) completionFrameRows(title string, cols, limit int) []string {
+	if !u.completionActive || limit <= 0 {
+		return nil
+	}
+	matches, start, end := u.completionWindow()
+	if end <= start {
+		return nil
+	}
+	rows := make([]string, 0, limit)
+	rows = append(rows, u.paint("dim", clipCellsANSI(title, cols)))
+	for i := start; i < end && len(rows) < limit; i++ {
+		prefix := "  "
+		style := ""
+		if i == u.completionIndex {
+			prefix = "› "
+			style = u.col.invert
+		}
+		rows = append(rows, style+clipCellsANSI(prefix+matches[i], cols)+u.col.reset)
+	}
+	if len(rows) < limit {
+		rows = append(rows, u.paint("hint", clipCellsANSI("Enter/Tab accept · Esc close", cols)))
+	}
+	return rows
+}
+
+func (u *UI) flushFrame(frame []string, cols, rows int, fullRepaint bool) {
+	var b strings.Builder
+	b.Grow(len(frame)*(cols+16) + 64)
+	b.WriteString("\x1b[?2026h\x1b[?25l")
+	if fullRepaint || len(u.lastFrame) != len(frame) || u.lastFrameCols != cols || u.lastFrameRows != rows {
+		b.WriteString("\x1b[2J\x1b[H")
+		for i, row := range frame {
+			fmt.Fprintf(&b, "\x1b[%d;1H%s", i+1, row)
+		}
+	} else {
+		for i, row := range frame {
+			if i < len(u.lastFrame) && u.lastFrame[i] == row {
+				continue
+			}
+			fmt.Fprintf(&b, "\x1b[%d;1H%s", i+1, row)
+		}
+	}
+	b.WriteString("\x1b[?2026l")
+	_, _ = os.Stdout.WriteString(b.String())
+	u.lastFrame = append(u.lastFrame[:0], frame...)
+	u.lastFrameCols = cols
+	u.lastFrameRows = rows
+}
+
+func (u *UI) overlayRows(cols, rows int) ([]string, int) {
+	o := u.overlay
+	if o == nil {
+		return nil, 0
+	}
+	if cols < 8 {
+		cols = 8
+	}
+	if rows < 4 {
+		rows = 4
+	}
+	width := min(82, cols-2)
+	if width < 20 {
+		width = max(4, cols-2)
+	}
+	visibleItems := min(len(o.items), 12)
+	height := visibleItems + 5
+	startRow := (rows-height)/2 + 1
+	if startRow < 1 {
+		startRow = 1
+	}
+	if maxStart := rows-height+1; startRow > maxStart {
+		startRow = max(1, maxStart)
+	}
+	startCol := max(1, (cols-width)/2+1)
+	inner := width - 2
+	if inner < 1 {
+		inner = 1
+	}
+	pad := func(text string) string {
+		clipped := clipCellsANSI(text, inner)
+		if gap := inner-ansiCellWidth(clipped); gap > 0 {
+			return clipped + strings.Repeat(" ", gap)
+		}
+		return clipped
+	}
+	fullRow := func(box string) string {
+		left := startCol - 1
+		right := cols-1-(left+width)
+		if right < 0 {
+			right = 0
+		}
+		return strings.Repeat(" ", left) + box + strings.Repeat(" ", right)
+	}
+	boxRow := func(body, style string) string {
+		return fullRow(style+"│"+pad(body)+"│"+u.col.reset)
+	}
+	out := make([]string, 0, height+1)
+	out = append(out, fullRow(u.col.bold+"┌"+strings.Repeat("─", inner)+"┐"+u.col.reset))
+	out = append(out, boxRow(" "+overlaySearchTitle(o), u.col.bold))
+	start := o.index - 5
+	if start < 0 {
+		start = 0
+	}
+	if start+visibleItems > len(o.items) {
+		start = max(0, len(o.items)-visibleItems)
+	}
+	for i := 0; i < visibleItems; i++ {
+		idx := start+i
+		prefix := "  "
+		style := ""
+		if idx == o.index {
+			prefix = "› "
+			style = u.col.invert
+		}
+		out = append(out, boxRow(prefix+o.items[idx], style))
+	}
+	description := ""
+	if o.kind == "settings-category" && len(o.keys) > 0 && o.index >= 0 && o.index < len(o.keys) {
+		for _, field := range config.Settings() {
+			if field.Key == o.keys[o.index] {
+				description = field.Description
+				break
+			}
+		}
+	}
+	out = append(out, boxRow(description, u.col.dim))
+	out = append(out, boxRow(overlaySearchFooter(o), u.col.bold))
+	out = append(out, fullRow(u.col.bold+"└"+strings.Repeat("─", inner)+"┘"+u.col.reset))
+	return out, startRow
+}
+
 func (u *UI) renderPromptOnly(cols int) {
 	if u.lineMode {
 		u.renderLinePrompt()
@@ -6533,6 +6699,8 @@ func readEscape(r *bufio.Reader) (string, error) {
 		return "ALT-Y", nil
 	case 'o', 'O':
 		return "ALT-O", nil
+	case 'p', 'P':
+		return "ALT-P", nil
 	}
 	if ch != '[' {
 		return "ESC", nil

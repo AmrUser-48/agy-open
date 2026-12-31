@@ -20,6 +20,7 @@ import (
 	"github.com/AmrUser-48/agy-open/internal/scheduler"
 	"github.com/AmrUser-48/agy-open/internal/theme"
 	"github.com/AmrUser-48/agy-open/internal/tools"
+	terminalui "github.com/AmrUser-48/agy-open/internal/tui"
 )
 
 const htmlUI = `<!DOCTYPE html>
@@ -370,6 +371,13 @@ const htmlUI = `<!DOCTYPE html>
         form { background: var(--surface); border-top: 1px solid var(--border); padding: 16px 20px; display: flex; gap: 12px; max-width: 950px; width: 100%; margin: 0 auto; align-items: flex-end; }
         textarea { flex: 1; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 12px 16px; font-family: inherit; font-size: 0.95rem; border-radius: 8px; outline: none; resize: none; max-height: 180px; min-height: 48px; line-height: 1.4; }
         textarea:focus { border-color: var(--accent); }
+        form { position: relative; }
+        #slash-suggestions { position:absolute; left:20px; bottom:calc(100% + 6px); z-index:30; width:min(520px,calc(100% - 40px)); max-height:240px; overflow:auto; padding:5px; background:var(--surface); border:1px solid var(--border); border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.28); }
+        #slash-suggestions[hidden] { display:none; }
+        .slash-suggestion { display:flex; align-items:baseline; gap:12px; width:100%; padding:7px 9px; border:0; border-radius:5px; background:transparent; color:var(--text); text-align:left; font:inherit; cursor:pointer; }
+        .slash-suggestion:hover,.slash-suggestion:focus { background:var(--bg); outline:none; }
+        .slash-suggestion-name { flex:0 0 auto; color:var(--accent); font:0.82rem var(--font-code); }
+        .slash-suggestion-description { min-width:0; overflow:hidden; color:var(--text-dim); font-size:.78rem; text-overflow:ellipsis; white-space:nowrap; }
         button.send-btn { background: var(--accent); color: var(--bg); border: none; padding: 12px 24px; font-family: inherit; font-weight: bold; cursor: pointer; border-radius: 8px; font-size: 0.95rem; height: 48px;  white-space: nowrap; }
         @keyframes pulse {
             0% { opacity: 1; transform: scale(1); }
@@ -637,6 +645,7 @@ const htmlUI = `<!DOCTYPE html>
         <div id="chat"></div>
 
         <form id="form">
+            <div id="slash-suggestions" role="listbox" aria-label="Slash commands" hidden></div>
             <textarea id="prompt" rows="1" placeholder="Message agy-open... (Shift+Enter for newline)" autofocus required></textarea>
             <button type="submit" class="send-btn" id="send-btn">Send</button>
         </form>
@@ -647,6 +656,16 @@ const htmlUI = `<!DOCTYPE html>
         const form = document.getElementById('form');
         const promptInput = document.getElementById('prompt');
         const sendBtn = document.getElementById('send-btn');
+        const slashSuggestions = document.getElementById('slash-suggestions');
+        let slashCommandCatalog = [];
+
+        fetch('/api/commands').then((response) => {
+            if (!response.ok) throw new Error('command catalog unavailable');
+            return response.json();
+        }).then((commands) => {
+            slashCommandCatalog = Array.isArray(commands) ? commands : [];
+            updateSlashSuggestions();
+        }).catch(() => {});
         const themeSelect = document.getElementById('theme-select');
         const webBackgroundColor = document.getElementById('web-background-color');
         const webForegroundColor = document.getElementById('web-foreground-color');
@@ -716,21 +735,73 @@ const htmlUI = `<!DOCTYPE html>
         }
         configBtn.onclick = openConfiguration;
 
+        function updateSlashSuggestions() {
+            const value = promptInput.value;
+            const token = value.split(/\s/, 1)[0].toLowerCase();
+            if (!token.startsWith('/') || /\s/.test(value)) {
+                slashSuggestions.hidden = true;
+                slashSuggestions.replaceChildren();
+                return [];
+            }
+            const matches = slashCommandCatalog.filter((command) => command.name.toLowerCase().startsWith(token)).slice(0, 8);
+            slashSuggestions.replaceChildren();
+            for (const command of matches) {
+                const option = document.createElement('button');
+                option.type = 'button';
+                option.className = 'slash-suggestion';
+                option.setAttribute('role', 'option');
+                const name = document.createElement('span');
+                name.className = 'slash-suggestion-name';
+                name.textContent = command.name;
+                const description = document.createElement('span');
+                description.className = 'slash-suggestion-description';
+                const webAction = command.name.toLowerCase() === '/config' || command.name.toLowerCase() === '/settings';
+                description.textContent = (command.description || '') + (webAction ? ' · opens web configuration' : ' · terminal command');
+                option.append(name, description);
+                option.onclick = () => {
+                    promptInput.value = command.name + ' ';
+                    slashSuggestions.hidden = true;
+                    promptInput.focus();
+                    promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+                };
+                slashSuggestions.appendChild(option);
+            }
+            slashSuggestions.hidden = matches.length === 0;
+            return matches;
+        }
+
         // Auto-growing textarea
         promptInput.oninput = () => {
             if (promptInput.value.includes('\n') || promptInput.scrollHeight > promptInput.clientHeight) {
                 promptInput.style.height = 'auto';
                 promptInput.style.height = Math.min(promptInput.scrollHeight, 180) + 'px';
             }
+            updateSlashSuggestions();
         };
 
-        // Shift+Enter support
+        // Tab completes the best slash command; Shift+Enter inserts a newline.
         promptInput.onkeydown = (e) => {
+            if (e.key === 'Tab' && !e.shiftKey) {
+                const matches = updateSlashSuggestions();
+                if (matches.length) {
+                    e.preventDefault();
+                    const token = promptInput.value.split(/\s/, 1)[0].toLowerCase();
+                    const exact = matches.find((command) => command.name.toLowerCase() === token);
+                    promptInput.value = (exact || matches[0]).name + ' ';
+                    slashSuggestions.hidden = true;
+                    promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    return;
+                }
+            }
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 form.requestSubmit();
             }
         };
+        promptInput.onblur = (e) => {
+            if (!slashSuggestions.contains(e.relatedTarget)) slashSuggestions.hidden = true;
+        };
+        promptInput.onfocus = () => updateSlashSuggestions();
 
         const fontStacks = {
             system: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
@@ -1668,10 +1739,21 @@ const htmlUI = `<!DOCTYPE html>
 
             const prompt = promptInput.value.trim();
             if (!prompt) return;
-            if (prompt === '/config' || prompt === '/settings') {
+            const commandToken = prompt.split(/\s+/, 1)[0].toLowerCase();
+            if (commandToken.startsWith('/')) {
+                if (commandToken === '/config' || commandToken === '/settings') {
+                    promptInput.value = '';
+                    promptInput.style.height = 'auto';
+                    openConfiguration();
+                    return;
+                }
+                const knownCommand = slashCommandCatalog.some((command) => command.name.toLowerCase() === commandToken);
+                appendMessage('agy', knownCommand
+                    ? commandToken + ' is a terminal-only command and is not available in the web UI. Use the terminal or the web controls in the sidebar.'
+                    : 'Unknown slash command: ' + commandToken + '. This command was not sent to the model.', 'assistant');
                 promptInput.value = '';
                 promptInput.style.height = 'auto';
-                openConfiguration();
+                promptInput.focus();
                 return;
             }
             promptInput.value = '';
@@ -2447,6 +2529,15 @@ func Start(addr string, a *agent.Agent, schedulers ...*scheduler.Scheduler) erro
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(htmlUI))
+	}))
+
+	mux.HandleFunc("/api/commands", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(terminalui.SlashCommandCatalog())
 	}))
 
 	plainPage := func(w http.ResponseWriter, pageError string) {
