@@ -36,6 +36,10 @@ func (u *UI) selectQuickAction(index int, ctx context.Context) {
 	action := u.overlay.values[index]
 	u.overlay = nil
 	switch action {
+	case "skills":
+		u.command("/skills", ctx)
+	case "teamwork":
+		u.notifyMessage("info", "Enter a task with /teamwork <task> from the prompt.")
 	case "models":
 		u.fetchModels(ctx)
 	case "agents":
@@ -43,6 +47,10 @@ func (u *UI) selectQuickAction(index int, ctx context.Context) {
 	case "settings":
 		u.openSettings()
 	case "permissions":
+		if u.agent == nil {
+			u.notifyMessage("error", "agent is not available")
+			return
+		}
 		u.overlay = &overlay{
 			title:  "Permissions",
 			items:  append([]string(nil), permissionModeNames...),
@@ -59,16 +67,6 @@ func (u *UI) selectQuickAction(index int, ctx context.Context) {
 	case "help":
 		u.openHelp()
 	default:
-		u.notifyMessage("info", "This action is not available in the current UI build")
-	}
-	if u.lineMode {
-		u.clearPrompt()
-		if u.overlay != nil {
-			u.renderLineOverlay()
-		} else {
-			u.printPrompt()
-		}
-	} else {
-		u.render()
+		u.notifyMessage("error", "unknown quick action")
 	}
 }
