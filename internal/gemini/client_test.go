@@ -187,6 +187,75 @@ func TestConsumerProjectDoesNotOnboard(t *testing.T) {
 	}
 }
 
+func TestGenerateAntigravityWebSearchUsesAdvertisedSearchModel(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	var paths []string
+	var searchEnvelope map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/v1internal:fetchAvailableModels":
+			_, _ = io.WriteString(w, `{"models":[],"webSearchModelIds":["gemini-search-backend","gemini-search-backup"]}`)
+		case "/v1internal:generateContent":
+			if err := json.NewDecoder(r.Body).Decode(&searchEnvelope); err != nil {
+				t.Fatalf("decode web_search envelope: %v", err)
+			}
+			_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"grounded notes"}]},"groundingMetadata":{"webSearchQueries":["AGY native search"],"groundingChunks":[{"web":{"uri":"https://example.com/source","title":"Source"}}]}}]}}`)
+		default:
+			t.Fatalf("unexpected Antigravity path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("CLOUD_CODE_URL", server.URL)
+
+	client, err := New("claude-sonnet-4-6", staticTokenSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.caLoaded = true
+	client.caProject = "test-project"
+	client.HTTP = server.Client()
+
+	content, err := client.GenerateAntigravityWebSearch(context.Background(), Request{
+		Contents: []Content{{Role: "user", Parts: []Part{{Text: "Search for AGY."}}}},
+		Tools: []map[string]any{{"googleSearch": map[string]any{}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 || paths[0] != "/v1internal:fetchAvailableModels" || paths[1] != "/v1internal:generateContent" {
+		t.Fatalf("Antigravity request paths = %v", paths)
+	}
+	if got := searchEnvelope["model"]; got != "gemini-search-backend" {
+		t.Fatalf("Search model = %#v, want advertised backend", got)
+	}
+	if got := searchEnvelope["requestType"]; got != "web_search" {
+		t.Fatalf("requestType = %#v, want web_search", got)
+	}
+	request, ok := searchEnvelope["request"].(map[string]any)
+	if !ok {
+		t.Fatalf("request = %#v", searchEnvelope["request"])
+	}
+	tools, ok := request["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("web_search tools = %#v, want one built-in tool group", request["tools"])
+	}
+	toolGroup := tools[0].(map[string]any)
+	if _, ok := toolGroup["googleSearch"]; !ok {
+		t.Fatalf("web_search request omitted googleSearch: %#v", toolGroup)
+	}
+	if _, ok := toolGroup["functionDeclarations"]; ok {
+		t.Fatalf("web_search request included AGY function declarations: %#v", toolGroup)
+	}
+	if content.Grounding == nil || len(content.Grounding.GroundingChunks) != 1 {
+		t.Fatalf("grounding metadata = %#v", content.Grounding)
+	}
+	if content.Parts[0].Text != "grounded notes" {
+		t.Fatalf("search response text = %q", content.Parts[0].Text)
+	}
+}
+
 func TestAntigravityEndpointDefaultsToDaily(t *testing.T) {
 	t.Setenv("CLOUD_CODE_URL", "")
 	t.Setenv("AGY_CLOUD_CODE_URL", "")

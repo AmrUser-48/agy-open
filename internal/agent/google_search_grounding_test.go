@@ -18,10 +18,10 @@ func TestGoogleSearchGroundingProviderEligibilityAndToolSeparation(t *testing.T)
 		wantError bool
 	}{
 		{name:"off by default", provider:"gemini", model:"gemini-3.1-flash-lite", mode:config.SearchModeOff},
-		{name:"Antigravity Search is not advertised for 3.8", provider:"gemini", model:"gemini-3.8-flash-medium", mode:config.SearchModeGoogle, wantError:true},
+		{name:"Antigravity 3.8 uses provider-level Search", provider:"gemini", model:"gemini-3.8-flash-medium", mode:config.SearchModeGoogle},
 		{name:"Antigravity 3.1 Flash-Lite uses separate Search preflight", provider:"gemini", model:"gemini-3.1-flash-lite", mode:config.SearchModeGoogle},
-		{name:"Antigravity 3.5 does not support native Search", provider:"gemini", model:"gemini-3.5-flash-lite", mode:config.SearchModeGoogle, wantError:true},
-		{name:"Antigravity rejects 2.5 fallback", provider:"gemini", model:"gemini-2.5-flash-thinking", mode:config.SearchModeGoogle, wantError:true},
+		{name:"Antigravity 3.5 uses provider-level Search", provider:"gemini", model:"gemini-3.5-flash-lite", mode:config.SearchModeGoogle},
+		{name:"Antigravity custom model uses provider-level Search", provider:"gemini", model:"claude-sonnet-4-6", mode:config.SearchModeGoogle},
 		{name:"Gemini Developer API 3.8", provider:"gemini-api", model:"gemini-3.8-flash", mode:config.SearchModeGoogle, wantSearch:true},
 		{name:"Gemini Developer API 3.5 Flash-Lite", provider:"gemini-api", model:"gemini-3.5-flash-lite", mode:config.SearchModeGoogle, wantSearch:true},
 		{name:"Tavily mode does not add native Google Search", provider:"gemini", model:"gemini-3.5-flash-lite", mode:config.SearchModeTavily},
@@ -51,8 +51,11 @@ func TestSearchModesForModel(t *testing.T) {
 	if got := SearchModesForModel("gemini", "gemini-3.1-flash-lite"); !reflect.DeepEqual(got, []string{config.SearchModeOff, config.SearchModeGoogle, config.SearchModeTavily}) {
 		t.Fatalf("Antigravity 3.1 search modes = %v", got)
 	}
-	if got := SearchModesForModel("gemini", "gemini-3.5-flash-lite"); !reflect.DeepEqual(got, []string{config.SearchModeOff, config.SearchModeTavily}) {
+	if got := SearchModesForModel("gemini", "gemini-3.5-flash-lite"); !reflect.DeepEqual(got, []string{config.SearchModeOff, config.SearchModeGoogle, config.SearchModeTavily}) {
 		t.Fatalf("Antigravity 3.5 search modes = %v", got)
+	}
+	if got := SearchModesForModel("gemini", "claude-sonnet-4-6"); !reflect.DeepEqual(got, []string{config.SearchModeOff, config.SearchModeGoogle, config.SearchModeTavily}) {
+		t.Fatalf("Antigravity alternate-provider model search modes = %v", got)
 	}
 }
 

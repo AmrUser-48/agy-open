@@ -291,6 +291,7 @@ func newClient(model, apiKey string, tokens TokenSource, apiKeyOnly bool) (*Clie
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 32
 	transport.MaxIdleConnsPerHost = 8
+	transport.Proxy = auth.ProxyForRequest
 	return &Client{
 		Model:      model,
 		Key:        apiKey,
@@ -419,7 +420,7 @@ func (c *Client) EstimateInputTokens(ctx context.Context, request Request) (int6
 
 	resp, err := c.HTTP.Do(httpReq)
 	if err != nil {
-		return 0, fmt.Errorf("Gemini Developer API countTokens request: %w", err)
+		return 0, auth.WrapNetworkError("Gemini Developer API countTokens request", err)
 	}
 	defer resp.Body.Close()
 
@@ -466,10 +467,107 @@ func (c *Client) generateAntigravity(ctx context.Context, req Request) (Content,
 		UserAgent:   "antigravity",
 		RequestType: "agent",
 	}
-	return c.postAntigravity(ctx, token, "generateContent", body, false, req.Diagnostics)
+	return c.postAntigravity(ctx, token, "generateContent", body, false, req.Diagnostics, c.Model)
 }
 
-func (c *Client) postAntigravity(ctx context.Context, token, method string, body any, stream bool, diagnostics *RequestDiagnostics) (Content, error) {
+// GenerateAntigravityWebSearch executes the built-in Google Search capability
+// through Antigravity's dedicated web_search request type. It chooses from the
+// account-advertised webSearchModelIds, preferring the selected model when it
+// is eligible. This keeps Search independent of the chat model's capabilities.
+func (c *Client) GenerateAntigravityWebSearch(ctx context.Context, req Request) (Content, error) {
+	if c.apiKeyOnly {
+		return Content{}, errors.New("Antigravity web_search requires Antigravity OAuth")
+	}
+	token, err := c.oauthToken(ctx)
+	if err != nil {
+		return Content{}, err
+	}
+	project, err := c.codeAssistProject(ctx, token)
+	if err != nil {
+		return Content{}, err
+	}
+	raw, err := c.codeAssistPost(ctx, token, "fetchAvailableModels", map[string]any{"project": project})
+	if err != nil {
+		return Content{}, fmt.Errorf("fetch Antigravity Search model catalogue: %w", err)
+	}
+	var catalogue map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &catalogue); err != nil {
+		return Content{}, fmt.Errorf("decode Antigravity Search model catalogue: %w", err)
+	}
+
+	var candidates []string
+	if payload, advertised := catalogue["webSearchModelIds"]; advertised {
+		if err := json.Unmarshal(payload, &candidates); err != nil {
+			return Content{}, fmt.Errorf("decode Antigravity webSearchModelIds: %w", err)
+		}
+		candidates = normalizeSearchModelIDs(candidates)
+		preferred := strings.TrimSpace(strings.TrimPrefix(c.Model, "models/"))
+		for i, candidate := range candidates {
+			if candidate == preferred && i > 0 {
+				candidates = append([]string{candidate}, append(candidates[:i], candidates[i+1:]...)...)
+				break
+			}
+		}
+		if len(candidates) == 0 {
+			return Content{}, errors.New("this Antigravity account did not advertise any Google Search models")
+		}
+	} else {
+		// Older account catalogues may omit webSearchModelIds. Try the
+		// configured model first, then AGY's previously verified Search model.
+		candidates = normalizeSearchModelIDs([]string{c.Model, "gemini-3.1-flash-lite"})
+	}
+
+	req = prepareAntigravityRequest(req)
+	var lastErr error
+	for _, searchModel := range candidates {
+		if err := ctx.Err(); err != nil {
+			return Content{}, err
+		}
+		promptID, err := newPromptID()
+		if err != nil {
+			return Content{}, err
+		}
+		body := antigravityEnvelope{
+			Project:     project,
+			RequestID:   "web-search-" + promptID,
+			Request:     req,
+			Model:       searchModel,
+			UserAgent:   "antigravity",
+			RequestType: "web_search",
+		}
+		content, callErr := c.postAntigravity(ctx, token, "generateContent", body, false, req.Diagnostics, searchModel)
+		if callErr != nil {
+			lastErr = fmt.Errorf("Antigravity web_search with %s: %w", searchModel, callErr)
+			continue
+		}
+		if content.Grounding == nil ||
+			(len(content.Grounding.WebSearchQueries) == 0 && len(content.Grounding.GroundingChunks) == 0 && content.Grounding.SearchEntryPoint == nil) {
+			lastErr = fmt.Errorf("Antigravity web_search model %s returned no grounding metadata", searchModel)
+			continue
+		}
+		return content, nil
+	}
+	if lastErr != nil {
+		return Content{}, lastErr
+	}
+	return Content{}, errors.New("Antigravity has no usable Google Search model")
+}
+
+func normalizeSearchModelIDs(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "models/"))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func (c *Client) postAntigravity(ctx context.Context, token, method string, body any, stream bool, diagnostics *RequestDiagnostics, usageModel string) (Content, error) {
 	endpoint := c.antigravityEndpoint()
 	u := endpoint + "/v1internal:" + method
 	if stream {
@@ -491,7 +589,7 @@ func (c *Client) postAntigravity(ctx context.Context, token, method string, body
 	}
 	resp, err := c.HTTP.Do(reqHTTP)
 	if err != nil {
-		return Content{}, err
+		return Content{}, auth.WrapNetworkError("Google model request", err)
 	}
 	defer resp.Body.Close()
 
@@ -516,7 +614,7 @@ func (c *Client) postAntigravity(ctx context.Context, token, method string, body
 	}
 	content := decoded.Response.Candidates[0].Content
 	content.Grounding = decoded.Response.Candidates[0].GroundingMetadata
-	content.Usage = tokenusage.FromGeminiMetadata("gemini-antigravity", c.Model, decoded.Response.Usage)
+	content.Usage = tokenusage.FromGeminiMetadata("gemini-antigravity", usageModel, decoded.Response.Usage)
 	return content, nil
 }
 
@@ -526,7 +624,7 @@ func (c *Client) decodePublicResponse(reqHTTP *http.Request, diagnostics *Reques
 	}
 	resp, err := c.HTTP.Do(reqHTTP)
 	if err != nil {
-		return Content{}, err
+		return Content{}, auth.WrapNetworkError("Google model request", err)
 	}
 	defer resp.Body.Close()
 
@@ -671,7 +769,7 @@ func (c *Client) codeAssistGet(ctx context.Context, token, operation string) ([]
 	setAntigravityHeaders(req)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, auth.WrapNetworkError("Google API request", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
@@ -694,7 +792,7 @@ func (c *Client) codeAssistPost(ctx context.Context, token, method string, body 
 	setAntigravityHeaders(req)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, auth.WrapNetworkError("Google API request", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
@@ -762,7 +860,7 @@ func (c *Client) publicModelsJSON(ctx context.Context) ([]byte, error) {
 	req.Header.Set("x-goog-api-key", c.Key)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, auth.WrapNetworkError("Google API request", err)
 	}
 	defer resp.Body.Close()
 
